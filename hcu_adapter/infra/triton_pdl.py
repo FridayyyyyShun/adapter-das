@@ -74,3 +74,23 @@ def install():
         "HCU adapter: triton hcu make_amdgcn PDL stripper installed "
         "(gfx936 griddepcontrol unsupported)"
     )
+
+
+def disable_sglang_qk_pdl():
+    """Disable the fused QK kernel's PDL before HIP Triton lowering."""
+    from importlib import import_module
+
+    import torch
+
+    if torch.version.hip is None:
+        return
+    name = "sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate"
+    try:
+        module = import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name == name:
+            return
+        raise
+    if getattr(module, "_ENABLE_PDL", False):
+        module._ENABLE_PDL = False
+        LOG.info("HCU adapter: disabled PDL for %s", name)

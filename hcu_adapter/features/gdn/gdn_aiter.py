@@ -11,7 +11,8 @@ The upstream faces (sglang 0.5.21, ``sglang.kernels.ops.attention.fla``):
   HBM stream) — the heaviest prefill stage; aiter ships the CK
   ``chunk_gated_delta_rule_fwd_sglang_hip_blockdim64`` with the same
   (h, v_new) return contract and the same [B, NT, H, V, K] h layout
-  (gfx93x wave64-tuned, blockdim64).
+  (gfx93x wave64-tuned, blockdim64). On gfx928 the CK launch is not
+  supported; prefill state recursion keeps upstream Triton.
 - ``fused_recurrent_gated_delta_rule_packed_decode`` (decode fused
   QKV+gating+recurrence) — aiter ships
   ``aiter_fused_recurrent_gated_delta_rule_packed_decode`` with the same
@@ -47,6 +48,7 @@ numerics gate + e2e row graduate this to candidate/production).
 
 """
 
+from functools import lru_cache
 import inspect
 from importlib import metadata
 import logging
@@ -55,6 +57,17 @@ import types
 import torch
 
 LOG = logging.getLogger("hcu.adapter")
+
+
+@lru_cache(maxsize=None)
+def _aiter_prefill_supported(device):
+    if torch.version.hip is None or device.type != "cuda":
+        return True
+    arch = torch.cuda.get_device_properties(device).gcnArchName.partition(":")[0]
+    if arch == "gfx928":
+        LOG.info("HCU adapter: gfx928 uses upstream Triton for GDN prefill state recursion")
+        return False
+    return True
 
 
 def _gather_states(pool, indices):
@@ -122,8 +135,9 @@ def _install_fwd_h_aiter(registry):
         B, T, Hg, K = k.shape
         H, V = u.shape[-2], u.shape[-1]
         # aiter instantiates K=V=128 BT=64 (the GDN production shape);
-        # anything else keeps the upstream triton kernel.
-        if K != 128 or V != 128:
+        # On gfx928 this CK kernel cannot launch; leave packed decode and
+        # target-verify dispatch independent of the prefill decision.
+        if K != 128 or V != 128 or not _aiter_prefill_supported(k.device):
             return _upstream_fallback(
                 k, w, u, g, gk, initial_state, initial_state_indices,
                 save_new_value, cu_seqlens, chunk_indices, use_exp2,
@@ -182,7 +196,7 @@ def _install_fwd_h_aiter(registry):
         target="sglang.kernels...fla.chunk_delta_h:chunk_gated_delta_rule_fwd_h",
         mechanism=registry.MECH_REBIND,
         detail="state recursion (fwd_h) -> aiter CK blockdim64; K=V=128 only, "
-               "rest keeps upstream triton; state pool gather/scatter wrap",
+               "gfx928 and other shapes keep upstream Triton; state pool gather/scatter wrap",
     )
     LOG.info(
         "HCU adapter: GDN prefill state recursion routed to aiter CK "

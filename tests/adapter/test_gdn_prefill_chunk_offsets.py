@@ -14,14 +14,15 @@ import types
 from unittest import mock
 
 import pytest
+import torch
 
 
 K = V = 128          # the aiter production shape (K=V=128, BT=64)
 H = 4
 
 
-def _shape(*dims):
-    return types.SimpleNamespace(shape=tuple(dims))
+def _shape(*dims, device="cpu"):
+    return types.SimpleNamespace(shape=dims, device=torch.device(device))
 
 
 def _install(tmp_path, monkeypatch):
@@ -139,3 +140,30 @@ def test_bridge_is_bound_in_both_fl_modules(tmp_path, monkeypatch):
     _, _, fwd_h = _install(tmp_path, monkeypatch)
     import sglang.kernels.ops.attention.fla.chunk as chunk_mod
     assert chunk_mod.chunk_gated_delta_rule_fwd_h is fwd_h
+
+
+
+@pytest.mark.parametrize(("arch", "backend"), [
+    ("gfx928:sramecc+:xnack-", "upstream"),
+    ("gfx936:sramecc+:xnack-", "aiter"),
+    ("gfx938:sramecc+:xnack-", "aiter"),
+])
+def test_prefill_ck_dispatch_uses_input_device_arch(tmp_path, monkeypatch, arch, backend):
+    from hcu_adapter.features.gdn import gdn_aiter
+
+    device = torch.device("cuda:2")
+    props = mock.Mock(return_value=types.SimpleNamespace(gcnArchName=arch))
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", props)
+    gdn_aiter._aiter_prefill_supported.cache_clear()
+    try:
+        upstream_calls, aiter_calls, fwd_h = _install(tmp_path, monkeypatch)
+        out = fwd_h(**_inputs(k=_shape(2, 128, H, K, device=device), chunk_offsets="offsets"))
+        assert out == (backend, None)
+        props.assert_called_once_with(device)
+        selected, untouched = (upstream_calls, aiter_calls) if backend == "upstream" else (aiter_calls, upstream_calls)
+        assert not untouched
+        assert len(selected) == 1
+        assert selected[0]["chunk_offsets"] == "offsets"
+    finally:
+        gdn_aiter._aiter_prefill_supported.cache_clear()
